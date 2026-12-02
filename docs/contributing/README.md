@@ -72,7 +72,20 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | skipped |
 | `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API | runs |
 | `check-torch-cuda-call` | Direct `torch.cuda.*` helpers outside platform adapters | runs |
+| `check-new-code` | New shared API, test policy, deploy YAML, and GitHub Actions violations | PR diff |
 | `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema | runs |
+
+The `check-new-code` hook compares matching files with the Git baseline.
+It checks literal CUDA device selection and top-level vendor imports in shared
+models, literal remote-code settings in shared loading code, selected shared
+architecture entry points, direct test imports and startup calls, explicit
+test hardware requests above four cards, deprecated deploy batch limits, and
+unpinned external Actions references. Dynamic hardware requirements and job
+collection still require validation in the target CI job.
+
+`check-buildkite` renders pipelines and checks CUDA step dependencies and
+statically written CI paths. Shared input changes and removal or renaming of
+Buildkite or test files trigger pipeline revalidation on local staged changes.
 
 Related config (not a new hook id): Ruff `TID251` also bans `librosa` and several
 `torch.cuda.*` names; typos is pinned and ignores git-describe hashes (`+g` +

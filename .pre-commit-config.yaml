@@ -156,12 +156,23 @@ repos:
       types: [python]
       additional_dependencies: [regex]
 
+    - id: check-new-code
+      name: Check new shared API and test policy violations
+      entry: python tools/pre_commit/check_new_code.py
+      language: python
+      files: ^((vllm_omni|tests)/.*\.py$|vllm_omni/deploy/.*\.ya?ml$|\.github/(workflows/.*|(.*/)?action)\.ya?ml$)
+      additional_dependencies: [pyyaml]
+      require_serial: true
+      stages: [pre-commit]
+
     - id: check-buildkite
       name: Validate Buildkite Pipelines
       entry: python tools/pre_commit/check_buildkite.py
       language: python
       files: ^\.buildkite/.*\.ya?ml$
       additional_dependencies: [pyyaml, check-jsonschema==0.38.0]
+      always_run: true
+      stages: [pre-commit]
 
     # Keep `suggestion` as the final hook. Run after autofix hooks so the
     # bypass/SKIP tip is not displaced.

@@ -12,6 +12,7 @@ rendered YAML is checked with check-jsonschema.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,104 @@ def _prepare_pipeline(path: Path) -> dict[str, Any]:
     return _render_test_pipeline(doc, changed_files=None)
 
 
+def _steps(doc: dict[str, Any]):
+    for step in doc.get("steps", []):
+        if isinstance(step, dict):
+            yield step
+            yield from _steps(step)
+
+
+def _dependency_errors(path: Path, doc: dict[str, Any]) -> list[str]:
+    if path.resolve().parent != ROOT / ".buildkite/cuda":
+        return []
+    steps = list(_steps(doc))
+    bootstrap = ROOT / ".buildkite/cuda/bootstrap-upload-steps.yml"
+    if path.name in {"test-ready.yml", "test-merge.yml", "test-nightly.yml", "test-weekly.yml"}:
+        steps += list(_steps(yaml.safe_load(bootstrap.read_text(encoding="utf-8"))))
+    graph: dict[str, set[str]] = {}
+    dependencies: set[str] = set()
+    errors = []
+    for step in steps:
+        raw = step.get("depends_on") or []
+        targets = (
+            value.get("step") if isinstance(value, dict) else value
+            for value in (raw if isinstance(raw, list) else [raw])
+        )
+        deps = {target for target in targets if isinstance(target, str)}
+        dependencies.update(deps)
+        key = step.get("key")
+        if not isinstance(key, str):
+            continue
+        if key in graph:
+            errors.append(f"duplicate step key {key!r}")
+        graph[key] = deps
+    errors.extend(f"unknown dependency {dep!r}" for dep in sorted(dependencies - graph.keys()))
+
+    remaining = set(graph)
+    while remaining:
+        ready = {key for key in remaining if not graph[key] & remaining}
+        if not ready:
+            errors.append(f"dependency cycle blocks: {', '.join(sorted(remaining))}")
+            break
+        remaining -= ready
+    return errors
+
+
+_STATIC_SCRIPT = re.compile(r"(?<![\w.$/])(?:\./)?\.buildkite/[\w./-]+\.sh(?=[\s'\";|&)]|$)")
+_PYTEST_PATH = re.compile(r"(?:^|\s)pytest(?:\s+[^\s;&|]+)*?\s+(tests/[\w./-]+)(?=[\s'\";|&)]|$)")
+
+
+def _static_path_errors(doc: dict[str, Any]) -> list[str]:
+    errors = []
+    for step in _steps(doc):
+        commands = step.get("commands", step.get("command", []))
+        for command in commands if isinstance(commands, list) else [commands]:
+            if not isinstance(command, str):
+                continue
+            for pattern in (_STATIC_SCRIPT, _PYTEST_PATH):
+                for match in pattern.finditer(command):
+                    reference = match.group(1) if match.lastindex else match.group()
+                    if not (ROOT / reference).exists():
+                        errors.append(f"step {step.get('key', step.get('label'))!r} references missing {reference!r}")
+    return errors
+
+
+def _shared_inputs_changed() -> bool:
+    from_ref = os.environ.get("PRE_COMMIT_FROM_REF")
+    to_ref = os.environ.get("PRE_COMMIT_TO_REF")
+    diff = [f"{from_ref}...{to_ref}"] if from_ref and to_ref else ["--cached"]
+    shared = subprocess.check_output(
+        [
+            "git",
+            "diff",
+            "--name-only",
+            *diff,
+            "--",
+            ".buildkite/common/",
+            ".buildkite/cuda/bootstrap-upload-steps.yml",
+            "pyproject.toml",
+            "tests/helpers/mark.py",
+            "tools/pre_commit/check_buildkite.py",
+        ],
+        cwd=ROOT,
+    )
+    removed = subprocess.check_output(
+        [
+            "git",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=D",
+            *diff,
+            "--",
+            ".buildkite/",
+            "tests/",
+        ],
+        cwd=ROOT,
+    )
+    return bool(shared or removed)
+
+
 def _validate(path: Path, doc: dict[str, Any]) -> int:
     with tempfile.NamedTemporaryFile(
         mode="w",
@@ -103,6 +202,15 @@ def _validate(path: Path, doc: dict[str, Any]) -> int:
 
 def main(argv: list[str]) -> int:
     rc = 0
+    if _shared_inputs_changed():
+        argv = sorted(
+            set(map(_normalize, argv))
+            | {
+                path.relative_to(ROOT).as_posix()
+                for path in (ROOT / ".buildkite").rglob("*")
+                if path.is_file() and path.suffix in {".yml", ".yaml"}
+            }
+        )
     for raw in argv:
         path = Path(raw)
         rel = _normalize(str(path))
@@ -116,7 +224,12 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"{rel}: {exc}\n")
             rc = 1
             continue
-        rc |= _validate(path, doc)
+        schema_error = _validate(path, doc)
+        rc |= schema_error
+        if not schema_error:
+            for error in _dependency_errors(path, doc) + _static_path_errors(doc):
+                sys.stderr.write(f"{rel}: {error}\n")
+                rc = 1
     return rc
 
 

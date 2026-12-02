@@ -38,4 +38,9 @@ jobs:
         # Don't run historical-debt hooks against the whole tree in CI yet.
         # They still run locally on changed files.
         env:
-          SKIP: check-mark,markdownlint-cli2,shellcheck,check-spdx-header,mypy-3.10
+          SKIP: check-new-code,check-mark,markdownlint-cli2,shellcheck,check-spdx-header,mypy-3.10
+      - name: Check new shared API and test policy violations
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: pre-commit run check-new-code --from-ref "$BASE_SHA" --to-ref HEAD
