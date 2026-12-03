@@ -193,22 +193,37 @@ def _parse_same_bin(value: Any) -> tuple[tuple[str, ...], ...]:
     return tuple(groups)
 
 
-def _same_bin_atoms(files: Sequence[str], groups: Sequence[Sequence[str]]) -> list[tuple[str, ...]]:
-    """Collapse each collected ``same_bin`` group into one atom, in path order.
+def _require_same_bin_collected(files: Sequence[str], groups: Sequence[Sequence[str]]) -> None:
+    """Fail when discovery returned only part of a ``same_bin`` group.
 
-    A group this step does not collect is ignored. A group that is only partly
-    collected fails: packing the present member alone is the split the group
-    exists to prevent. Atoms are ordered by the earliest path so an empty
-    group list deals files the same way as sorting the paths.
+    A static marker miss is not this case. That file is still discovered, and
+    the fallback deals it with the rest of its group. A path the step did not
+    collect cannot be kept in the same process.
+    """
+    present = set(files)
+    for group in groups:
+        found = [name for name in group if name in present]
+        absent = [name for name in group if name not in present]
+        if found and absent:
+            raise ValueError("automatic_shard same_bin group is missing collected files: " + ", ".join(absent))
+
+
+def _same_bin_atoms(files: Sequence[str], groups: Sequence[Sequence[str]]) -> list[tuple[str, ...]]:
+    """Collapse each complete ``same_bin`` group in ``files`` into one atom.
+
+    A group with only some of its members in ``files`` is not an atom. Callers
+    that pass a marker-matched subset rely on that, then place the other
+    member with :func:`_deal_extras`. A group this list does not touch is
+    ignored. Atoms follow the earliest path so an empty group list deals files
+    the same way as sorting the paths.
     """
     present = set(files)
     consumed: set[str] = set()
     multi: list[tuple[str, ...]] = []
     for group in groups:
         found = [name for name in group if name in present]
-        absent = [name for name in group if name not in present]
-        if found and absent:
-            raise ValueError("automatic_shard same_bin group is missing collected files: " + ", ".join(absent))
+        if len(found) != len(tuple(group)):
+            continue
         ordered = tuple(sorted(set(found)))
         if len(ordered) < 2:
             continue
@@ -297,6 +312,7 @@ def pack_files(
     """
     if not weights:
         return []
+    _require_same_bin_collected(list(weights), groups)
     atoms = _same_bin_atoms(list(weights), groups)
     folded = [(atom, sum(weights[name] for name in atom)) for atom in atoms]
     count = plan_shard_count([weight for _, weight in folded], budget_seconds, max_shards=max_shards)
@@ -342,6 +358,8 @@ def apply_automatic_shard(
             per_command.append((command, discovered))
             files.extend(discovered)
     files = sorted(set(files))
+    if shardable:
+        _require_same_bin_collected(files, policy.same_bin)
 
     paths = list(step.get("artifact_paths") or [])
     for pattern in ARTIFACT_PATHS:
@@ -528,14 +546,13 @@ def _spread_groups(
     """Deal each command's matches so every bin keeps a file for every command.
 
     ``count`` is already at least 2 and no larger than the smallest group.
+    Members of one ``same_bin`` group are assigned to one bin before the
+    per-command deal.
     """
     if len(groups) == 1:
         return _spread_files(sorted(set(groups[0])), count, same_bin=same_bin)
     bins: list[list[str]] = [[] for _ in range(count)]
     assigned: dict[str, int] = {}
-    # Bind a group before the per-command deal. Otherwise each command can
-    # place the two paths on different bins, and a later pack cannot put them
-    # back in one process.
     universe = [name for group in groups for name in group]
     multi = [atom for atom in _same_bin_atoms(universe, same_bin) if len(atom) > 1]
     for index, atom in enumerate(multi):

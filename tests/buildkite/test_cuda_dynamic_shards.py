@@ -287,7 +287,6 @@ def test_packed_bins_separate_slow_files() -> None:
 
 
 def test_same_bin_is_one_weight_so_the_heaviest_files_stay_together() -> None:
-    # 8 and 7 are the two heaviest. The default pack separates them.
     weights = {"flow.py": 8, "full.py": 7, "dac.py": 3, "tail.py": 2}
     assert pack_files(weights, budget_seconds=15) == [["flow.py", "tail.py"], ["full.py", "dac.py"]]
     bins = pack_files(weights, budget_seconds=15, groups=(("flow.py", "full.py"),))
@@ -329,11 +328,12 @@ def test_h100_engine_step_splits_warm_file_time_and_keeps_cosyvoice_together(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """File seconds that fit 80% of 15 minutes still shard, and the compile pair stays together.
+    """The measured warm-band floor still shards, and the compile pair stays together.
 
-    170+110+150+180 = 610s. That fits the default 720s budget and misses half of
-    the 15 minute timeout (450s). The two heaviest ungrouped files would land
-    in different bins once the step splits.
+    Unsharded file seconds on 2026-12-03 were flow_graph 144–172s, full_batch
+    104–109s, dac 139–149s, and completed sums 528–643s. Those sums fit the
+    default 720s budget and miss this step's 450s budget. The weights below are
+    that 528s floor: flow_graph 172, full_batch 104, dac 149, and a 103s tail.
     """
     raw = _raw_ready_step(H100_LABEL)
     policy = raw["automatic_shard"]
@@ -344,7 +344,8 @@ def test_h100_engine_step_splits_warm_file_time_and_keeps_cosyvoice_together(
 
     dac = "tests/model_executor/models/fish_speech/test_dac_channels_last.py"
     other = "tests/model_executor/models/other_test.py"
-    weights = {COSYVOICE_FLOW: 170, COSYVOICE_FULL: 110, dac: 150, other: 180}
+    weights = {COSYVOICE_FLOW: 172, COSYVOICE_FULL: 104, dac: 149, other: 103}
+    assert sum(weights.values()) == 528
     assert sum(weights.values()) < 15 * 60 * FILE_TIME_BUDGET_RATIO
     assert sum(weights.values()) > 15 * 60 * policy["file_time_budget_ratio"]
 
@@ -365,9 +366,9 @@ def test_h100_engine_step_splits_warm_file_time_and_keeps_cosyvoice_together(
     assert step["label"] == f"{H100_LABEL} · Shard %N/%t"
     home = _bin_with(_read_shard_lists("engine-model-executor-work-test-h100"), COSYVOICE_FLOW)
     assert COSYVOICE_FULL in home
+    ungrouped = pack_files(weights, budget_seconds=15 * 60 * policy["file_time_budget_ratio"])
+    assert _bin_with(ungrouped, COSYVOICE_FLOW) != _bin_with(ungrouped, COSYVOICE_FULL)
 
-    # The same weights under the default 80% budget stay one job, which is the
-    # wall this step was missing.
     default = apply_automatic_shard(
         {
             "label": H100_LABEL,
@@ -416,6 +417,72 @@ def test_h100_fallback_deals_cosyvoice_as_one_atom(monkeypatch: pytest.MonkeyPat
     assert grouped["parallelism"] >= 2
     home = _bin_with(_read_shard_lists("engine-model-executor-work-test-h100", tmp_path), COSYVOICE_FLOW)
     assert COSYVOICE_FULL in home
+
+
+_H100_FILE = """\
+import pytest
+
+pytestmark = [pytest.mark.core_model]
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+def test_h100():
+    pass
+"""
+
+_CPU_FILE = """\
+import pytest
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_cpu():
+    pass
+"""
+
+
+def test_static_miss_stays_with_its_same_bin_group(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    for name in ("test_flow.py", "test_a.py", "test_b.py", "test_c.py"):
+        (tests / name).write_text(_H100_FILE, encoding="utf-8")
+    (tests / "test_full.py").write_text(_CPU_FILE, encoding="utf-8")
+    flow = "tests/test_flow.py"
+    full = "tests/test_full.py"
+    step = apply_automatic_shard(
+        {
+            "label": "Grouped",
+            "automatic_shard": {"same_bin": [[flow, full]]},
+            "timeout_in_minutes": 15,
+            "commands": ["pytest -sv tests/ -m 'core_model and cuda and H100'"],
+        },
+        timings=None,
+        root=tmp_path,
+        log=lambda _message: None,
+    )
+    assert step["parallelism"] >= 2
+    home = _bin_with(_read_shard_lists("grouped", tmp_path), flow)
+    assert full in home
+
+
+def test_undiscovered_same_bin_member_fails_the_upload(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    discovered = ["tests/test_flow.py", "tests/test_a.py", "tests/test_b.py"]
+    monkeypatch.setattr(
+        "runtime_shard.discover_test_files",
+        lambda command, root: list(discovered) if "tests/" in command else [],
+    )
+    with pytest.raises(ValueError, match="missing collected files"):
+        apply_automatic_shard(
+            {
+                "label": "Grouped",
+                "automatic_shard": {"same_bin": [["tests/test_flow.py", "tests/test_full.py"]]},
+                "timeout_in_minutes": 15,
+                "commands": ["pytest -sv tests/ -m 'core_model and cuda and H100'"],
+            },
+            timings=None,
+            root=tmp_path,
+            log=lambda _message: None,
+        )
 
 
 def test_unmeasured_file_stays_weight_zero_and_still_runs(

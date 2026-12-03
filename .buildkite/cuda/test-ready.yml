@@ -255,13 +255,6 @@ steps:
 
       - label: "Engine&Model Executor&Work Test · H100"
         timeout_in_minutes: 15
-        # Warm file sums for this label fit 80% of 15 minutes (720s), so a
-        # boolean automatic_shard stays one job. Checkout, collection of the
-        # four directories, and compile variance then use the rest of the
-        # 900s timeout. Pack against half the timeout so that band opens
-        # another job. full_batch reuses the flow_graph fa2 compile in the
-        # same process; same_bin keeps that pair in one bin when the packer
-        # would otherwise separate the two heaviest files.
         automatic_shard:
           file_time_budget_ratio: 0.5
           same_bin:
