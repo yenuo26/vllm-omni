@@ -286,6 +286,138 @@ def test_packed_bins_separate_slow_files() -> None:
     assert bins == [["a.py", "d.py"], ["b.py", "c.py"]]
 
 
+def test_same_bin_is_one_weight_so_the_heaviest_files_stay_together() -> None:
+    # 8 and 7 are the two heaviest. The default pack separates them.
+    weights = {"flow.py": 8, "full.py": 7, "dac.py": 3, "tail.py": 2}
+    assert pack_files(weights, budget_seconds=15) == [["flow.py", "tail.py"], ["full.py", "dac.py"]]
+    bins = pack_files(weights, budget_seconds=15, groups=(("flow.py", "full.py"),))
+    assert bins == [["flow.py", "full.py"], ["dac.py", "tail.py"]]
+
+
+def test_partial_same_bin_group_fails_instead_of_packing_one_member() -> None:
+    with pytest.raises(ValueError, match="missing collected files"):
+        pack_files({"flow.py": 8, "other.py": 1}, budget_seconds=5, groups=(("flow.py", "full.py"),))
+
+
+def test_disjoint_same_bin_group_does_not_change_packing() -> None:
+    weights = {"a.py": 8, "b.py": 7, "c.py": 3, "d.py": 2}
+    plain = pack_files(weights, budget_seconds=15)
+    grouped = pack_files(weights, budget_seconds=15, groups=(("missing_a.py", "missing_b.py"),))
+    assert grouped == plain
+
+
+H100_LABEL = "Engine&Model Executor&Work Test · H100"
+COSYVOICE_FLOW = "tests/model_executor/models/cosyvoice3/test_cosyvoice3_flow_graph.py"
+COSYVOICE_FULL = "tests/model_executor/models/cosyvoice3/test_cosyvoice3_full_batch.py"
+
+
+def _raw_ready_step(label: str) -> dict:
+    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
+    for leaf in _leaves(document["steps"]):
+        if leaf.get("label") == label:
+            return leaf
+    raise AssertionError(f"missing ready step {label}")
+
+
+def _bin_with(lists: list[list[str]], name: str) -> list[str]:
+    homes = [group for group in lists if name in group]
+    assert len(homes) == 1
+    return homes[0]
+
+
+def test_h100_engine_step_splits_warm_file_time_and_keeps_cosyvoice_together(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """File seconds that fit 80% of 15 minutes still shard, and the compile pair stays together.
+
+    170+110+150+180 = 610s. That fits the default 720s budget and misses half of
+    the 15 minute timeout (450s). The two heaviest ungrouped files would land
+    in different bins once the step splits.
+    """
+    raw = _raw_ready_step(H100_LABEL)
+    policy = raw["automatic_shard"]
+    assert policy["file_time_budget_ratio"] == 0.5
+    assert [COSYVOICE_FLOW, COSYVOICE_FULL] in policy["same_bin"]
+    assert Path(COSYVOICE_FLOW).is_file()
+    assert Path(COSYVOICE_FULL).is_file()
+
+    dac = "tests/model_executor/models/fish_speech/test_dac_channels_last.py"
+    other = "tests/model_executor/models/other_test.py"
+    weights = {COSYVOICE_FLOW: 170, COSYVOICE_FULL: 110, dac: 150, other: 180}
+    assert sum(weights.values()) < 15 * 60 * FILE_TIME_BUDGET_RATIO
+    assert sum(weights.values()) > 15 * 60 * policy["file_time_budget_ratio"]
+
+    timings = tmp_path / "timings.json"
+    timings.write_text(json.dumps({"steps": {H100_LABEL: weights}}), encoding="utf-8")
+    monkeypatch.setenv("VLLM_OMNI_SHARD_TIMINGS", str(timings))
+    monkeypatch.delenv("MIRROR_HW", raising=False)
+    monkeypatch.setattr(
+        "runtime_shard.discover_test_files",
+        lambda command, root: list(weights) if "tests/worker_v2/" in command else [],
+    )
+
+    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
+    rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
+    step = next(leaf for leaf in _leaves(rendered["steps"]) if str(leaf.get("label", "")).startswith(H100_LABEL))
+    assert "automatic_shard" not in step
+    assert step["parallelism"] >= 2
+    assert step["label"] == f"{H100_LABEL} · Shard %N/%t"
+    home = _bin_with(_read_shard_lists("engine-model-executor-work-test-h100"), COSYVOICE_FLOW)
+    assert COSYVOICE_FULL in home
+
+    # The same weights under the default 80% budget stay one job, which is the
+    # wall this step was missing.
+    default = apply_automatic_shard(
+        {
+            "label": H100_LABEL,
+            "automatic_shard": True,
+            "timeout_in_minutes": 15,
+            "commands": list(raw["commands"]),
+        },
+        timings={H100_LABEL: weights},
+        root=tmp_path,
+        log=lambda _message: None,
+    )
+    assert "parallelism" not in default
+
+
+def test_h100_fallback_deals_cosyvoice_as_one_atom(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    raw = _raw_ready_step(H100_LABEL)
+    files = [
+        COSYVOICE_FLOW,
+        COSYVOICE_FULL,
+        "tests/model_executor/models/fish_speech/test_dac_channels_last.py",
+        "tests/model_executor/models/other_test.py",
+    ]
+    monkeypatch.setattr(
+        "runtime_shard.discover_test_files",
+        lambda command, root: list(files) if "tests/worker_v2/" in command else [],
+    )
+    command = list(raw["commands"])
+    common = {"label": H100_LABEL, "timeout_in_minutes": 15, "commands": command}
+
+    split = apply_automatic_shard(
+        {**common, "automatic_shard": True},
+        timings=None,
+        root=tmp_path,
+        log=lambda _message: None,
+    )
+    assert split["parallelism"] == 4
+    default_lists = _read_shard_lists("engine-model-executor-work-test-h100", tmp_path)
+    assert _bin_with(default_lists, COSYVOICE_FLOW) != _bin_with(default_lists, COSYVOICE_FULL)
+
+    grouped = apply_automatic_shard(
+        {**common, "automatic_shard": raw["automatic_shard"]},
+        timings=None,
+        root=tmp_path,
+        log=lambda _message: None,
+    )
+    assert grouped["parallelism"] >= 2
+    home = _bin_with(_read_shard_lists("engine-model-executor-work-test-h100", tmp_path), COSYVOICE_FLOW)
+    assert COSYVOICE_FULL in home
+
+
 def test_unmeasured_file_stays_weight_zero_and_still_runs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -4,11 +4,15 @@
 
 ``automatic_shard: true`` does not set ``parallelism`` in the pipeline YAML.
 The uploader sets it. With timings, it keeps one job unless this step's own
-timings show its measured files would miss 80% of ``timeout_in_minutes``.
-The rest of the job timeout is left for checkout, collection, and process
-startup, which are not in the file durations. It then packs those files with
-a greedy longest-processing-time assignment, never more than
-``MAX_AUTOMATIC_SHARDS``, and each shard runs only the files in its bin.
+timings show its measured files would miss the file-time budget. That budget
+is ``file_time_budget_ratio`` of ``timeout_in_minutes`` (default 80%). The
+rest of the job timeout is left for checkout, collection, and process
+startup, which are not in the file durations. A step may set the ratio below
+80% when that remainder is already gone and the official wall is still at
+the timeout. It then packs those files with a greedy longest-processing-time
+assignment, never more than ``MAX_AUTOMATIC_SHARDS``, and each shard runs
+only the files in its bin. ``same_bin`` groups are one weight on that pack
+and on the no-profile round-robin, so those paths stay in one process.
 Pytest still receives the original directories, so a directory ``conftest.py``
 loads with those tests; the timings plugin then drops every file that is not
 in the bin. The packing is not the smallest possible.
@@ -40,6 +44,7 @@ import json
 import os
 import re
 import shlex
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -133,12 +138,119 @@ def fallback_shard_count(file_count: int, *, max_shards: int = MAX_AUTOMATIC_SHA
     return min(max_shards, file_count)
 
 
-def _spread_files(files: list[str], count: int) -> list[list[str]]:
-    """Deal sorted paths round-robin so a missing profile still divides the suite."""
-    count = max(1, min(count, len(files)))
+class ShardPolicy(NamedTuple):
+    """Uploader-only ``automatic_shard`` value. ``True`` uses the defaults."""
+
+    file_time_budget_ratio: float
+    same_bin: tuple[tuple[str, ...], ...]
+
+
+def _parse_shard_policy(value: Any) -> ShardPolicy | None:
+    """Return the step policy, or ``None`` when automatic sharding is off.
+
+    ``True`` keeps the historical 80% budget and no groups. A mapping is the
+    step-local override. Unknown keys fail the upload so a typo cannot leave
+    the step on the default one-job plan.
+    """
+    if value is False or value is None:
+        return None
+    if value is True:
+        return ShardPolicy(FILE_TIME_BUDGET_RATIO, ())
+    if not isinstance(value, dict):
+        raise ValueError(f"automatic_shard must be true or a mapping, got {type(value).__name__}")
+    unknown = sorted(set(value) - {"file_time_budget_ratio", "same_bin"})
+    if unknown:
+        raise ValueError(f"automatic_shard has unknown keys: {', '.join(unknown)}")
+    ratio = value.get("file_time_budget_ratio", FILE_TIME_BUDGET_RATIO)
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+        raise ValueError("automatic_shard.file_time_budget_ratio must be a number in (0, 1]")
+    ratio_value = float(ratio)
+    if not 0.0 < ratio_value <= 1.0:
+        raise ValueError("automatic_shard.file_time_budget_ratio must be a number in (0, 1]")
+    return ShardPolicy(ratio_value, _parse_same_bin(value.get("same_bin", [])))
+
+
+def _parse_same_bin(value: Any) -> tuple[tuple[str, ...], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ValueError("automatic_shard.same_bin must be a list of file groups")
+    groups: list[tuple[str, ...]] = []
+    seen: set[str] = set()
+    for group in value:
+        if not isinstance(group, list) or len(group) < 2:
+            raise ValueError("automatic_shard.same_bin entries must list at least two test files")
+        paths: list[str] = []
+        for item in group:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("automatic_shard.same_bin entries must be repo-relative test paths")
+            path = item.replace("\\", "/").strip()
+            if path in paths or path in seen:
+                raise ValueError(f"automatic_shard file is listed in more than one same_bin group: {path}")
+            paths.append(path)
+        seen.update(paths)
+        groups.append(tuple(paths))
+    return tuple(groups)
+
+
+def _same_bin_atoms(files: Sequence[str], groups: Sequence[Sequence[str]]) -> list[tuple[str, ...]]:
+    """Collapse each collected ``same_bin`` group into one atom, in path order.
+
+    A group this step does not collect is ignored. A group that is only partly
+    collected fails: packing the present member alone is the split the group
+    exists to prevent. Atoms are ordered by the earliest path so an empty
+    group list deals files the same way as sorting the paths.
+    """
+    present = set(files)
+    consumed: set[str] = set()
+    multi: list[tuple[str, ...]] = []
+    for group in groups:
+        found = [name for name in group if name in present]
+        absent = [name for name in group if name not in present]
+        if found and absent:
+            raise ValueError("automatic_shard same_bin group is missing collected files: " + ", ".join(absent))
+        ordered = tuple(sorted(set(found)))
+        if len(ordered) < 2:
+            continue
+        overlap = [name for name in ordered if name in consumed]
+        if overlap:
+            raise ValueError("automatic_shard file is listed in more than one same_bin group: " + ", ".join(overlap))
+        consumed.update(ordered)
+        multi.append(ordered)
+    atoms: list[tuple[str, ...]] = []
+    emitted: set[str] = set()
+    for name in sorted(present):
+        if name in emitted:
+            continue
+        if name in consumed:
+            atom = next(atom for atom in multi if name in atom)
+            if atom[0] != name:
+                continue
+            atoms.append(atom)
+            emitted.update(atom)
+            continue
+        atoms.append((name,))
+        emitted.add(name)
+    return atoms
+
+
+def _spread_files(
+    files: list[str],
+    count: int,
+    *,
+    same_bin: Sequence[Sequence[str]] = (),
+) -> list[list[str]]:
+    """Deal sorted paths round-robin so a missing profile still divides the suite.
+
+    A ``same_bin`` group is one deal, placed where its earliest path would have
+    been. Later members do not take their own slots, so they cannot land in
+    the next bin the way adjacent paths do.
+    """
+    atoms = _same_bin_atoms(files, same_bin)
+    count = max(1, min(count, len(atoms)))
     bins: list[list[str]] = [[] for _ in range(count)]
-    for index, name in enumerate(sorted(files)):
-        bins[index % count].append(name)
+    for index, atom in enumerate(atoms):
+        bins[index % count].extend(atom)
     return bins
 
 
@@ -176,16 +288,23 @@ def pack_files(
     budget_seconds: float,
     *,
     max_shards: int = MAX_AUTOMATIC_SHARDS,
+    groups: Sequence[Sequence[str]] = (),
 ) -> list[list[str]]:
-    """Place each path into the bins selected by :func:`plan_shard_count`."""
+    """Place each path into the bins selected by :func:`plan_shard_count`.
+
+    ``groups`` are packed as one weight. The shard count sees that combined
+    weight, so a group is not split to make the longest bin shorter.
+    """
     if not weights:
         return []
-    count = plan_shard_count(list(weights.values()), budget_seconds, max_shards=max_shards)
+    atoms = _same_bin_atoms(list(weights), groups)
+    folded = [(atom, sum(weights[name] for name in atom)) for atom in atoms]
+    count = plan_shard_count([weight for _, weight in folded], budget_seconds, max_shards=max_shards)
     loads = [0.0] * count
     bins: list[list[str]] = [[] for _ in range(count)]
-    for name, weight in sorted(weights.items(), key=lambda item: (-item[1], item[0])):
+    for atom, weight in sorted(folded, key=lambda item: (-item[1], item[0])):
         index = min(range(count), key=loads.__getitem__)
-        bins[index].append(name)
+        bins[index].extend(atom)
         loads[index] += weight
     return [names for names in bins if names]
 
@@ -198,8 +317,8 @@ def apply_automatic_shard(
     log,
 ) -> dict[str, Any]:
     """Strip ``automatic_shard``, always collect timings, maybe set parallelism."""
-    enabled = step.pop("automatic_shard", False)
-    if not enabled:
+    policy = _parse_shard_policy(step.pop("automatic_shard", False))
+    if policy is None:
         return step
     label = str(step.get("label") or "<step>")
     commands = step.get("commands")
@@ -241,9 +360,10 @@ def apply_automatic_shard(
 
     timeout_min = step.get("timeout_in_minutes")
     try:
-        budget_seconds = float(timeout_min) * 60.0 * FILE_TIME_BUDGET_RATIO
+        budget_seconds = float(timeout_min) * 60.0 * policy.file_time_budget_ratio
     except (TypeError, ValueError):
         budget_seconds = 0.0
+    budget_label = f"{policy.file_time_budget_ratio:.0%} of {timeout_min} min"
     step_timings = None if not timings else timings.get(base_label(label))
     recorded_queue = load_step_queues().get(base_label(label), "")
     step_queue = str((step.get("agents") or {}).get("queue") or "")
@@ -252,31 +372,33 @@ def apply_automatic_shard(
         step_timings = None
     planned = _plan_weights(files, step_timings)
     if planned is None:
-        fallback = _plan_fallback(per_command, root)
+        fallback = _plan_fallback(per_command, root, groups=policy.same_bin)
         if fallback.bins is None:
             reason = "no timings for this step" if timings else "no timing profile"
             log(f"automatic-shard: {label!r} stays 1 job ({reason}; {fallback.hold})")
             step["commands"] = _instrument_commands(commands, instrumentable)
             return step
         bins = fallback.bins
-        detail = (
-            f"no timings; {len(bins)} jobs is min({MAX_AUTOMATIC_SHARDS} jobs, "
-            f"{fallback.eligible} marker-matching files)"
-        )
+        uncapped = fallback_shard_count(fallback.eligible, max_shards=MAX_AUTOMATIC_SHARDS)
+        if len(bins) == uncapped:
+            detail = (
+                f"no timings; {len(bins)} jobs is min({MAX_AUTOMATIC_SHARDS} jobs, "
+                f"{fallback.eligible} marker-matching files)"
+            )
+        else:
+            detail = (
+                f"no timings; {len(bins)} jobs after same_bin "
+                f"(min({MAX_AUTOMATIC_SHARDS}, {fallback.eligible} marker-matching files) before grouping)"
+            )
     else:
         weights, measured = planned
-        bins = pack_files(weights, budget_seconds)
+        bins = pack_files(weights, budget_seconds, groups=policy.same_bin)
         if len(bins) <= 1:
             reason = f"measured {measured}/{len(files)} files fit"
-            log(
-                f"automatic-shard: {label!r} stays 1 job "
-                f"({reason}; file budget {FILE_TIME_BUDGET_RATIO:.0%} of {timeout_min} min)"
-            )
+            log(f"automatic-shard: {label!r} stays 1 job ({reason}; file budget {budget_label})")
             step["commands"] = _instrument_commands(commands, instrumentable)
             return step
-        detail = (
-            f"measured {measured}/{len(files)} files, file budget {FILE_TIME_BUDGET_RATIO:.0%} of {timeout_min} min"
-        )
+        detail = f"measured {measured}/{len(files)} files, file budget {budget_label}"
 
     slug = _shard_slug(label)
     _write_file_shards(root, slug, bins)
@@ -326,7 +448,12 @@ def fallback_file_bins(command: str, root: Path) -> list[list[str]] | None:
     return _plan_fallback([(command, discover_test_files(command, root))], root).bins
 
 
-def _plan_fallback(per_command: list[tuple[str, list[str]]], root: Path) -> _Fallback:
+def _plan_fallback(
+    per_command: list[tuple[str, list[str]]],
+    root: Path,
+    *,
+    groups: Sequence[Sequence[str]] = (),
+) -> _Fallback:
     """Spread files that still have a test under each command's ``-m``.
 
     Shard count follows confirmed matches only. Any other file is dealt across
@@ -356,25 +483,66 @@ def _plan_fallback(per_command: list[tuple[str, list[str]]], root: Path) -> _Fal
     if count <= 1:
         noun = "file" if eligible == 1 else "files"
         return _Fallback(None, eligible, f"{eligible} marker-matching {noun} cannot split further")
-    bins = _spread_groups(matched_groups, count)
+    bins = _spread_groups(matched_groups, count, same_bin=groups)
     if not bins:
         return _Fallback(None, eligible, "marker matches do not cover every command")
     seen = {name for group in bins for name in group}
     extras = [name for name in sorted(set(unknown)) if name not in seen]
-    for index, name in enumerate(extras):
-        bins[index % len(bins)].append(name)
+    _deal_extras(bins, extras, groups)
+    bins = [names for names in bins if names]
+    if len(bins) <= 1:
+        return _Fallback(None, eligible, "same-bin groups leave one job")
     return _Fallback(bins, eligible, "")
 
 
-def _spread_groups(groups: list[list[str]], count: int) -> list[list[str]] | None:
+def _deal_extras(bins: list[list[str]], extras: list[str], groups: Sequence[Sequence[str]]) -> None:
+    """Place unconfirmed files without splitting a ``same_bin`` group.
+
+    A group that already has a member in a bin follows that member. A group
+    that is entirely unconfirmed is one round-robin deal.
+    """
+    if not extras or not bins:
+        return
+    placed = {name for group in bins for name in group}
+    extra_set = set(extras)
+    pending = [atom for atom in _same_bin_atoms([*placed, *extras], groups) if any(name in extra_set for name in atom)]
+    cursor = 0
+    for atom in pending:
+        missing = [name for name in atom if name not in placed]
+        if not missing:
+            continue
+        home = next((index for index, names in enumerate(bins) if any(name in names for name in atom)), None)
+        if home is None:
+            home = cursor % len(bins)
+            cursor += 1
+        bins[home].extend(missing)
+        placed.update(missing)
+
+
+def _spread_groups(
+    groups: list[list[str]],
+    count: int,
+    *,
+    same_bin: Sequence[Sequence[str]] = (),
+) -> list[list[str]] | None:
     """Deal each command's matches so every bin keeps a file for every command.
 
     ``count`` is already at least 2 and no larger than the smallest group.
     """
     if len(groups) == 1:
-        return _spread_files(sorted(set(groups[0])), count)
+        return _spread_files(sorted(set(groups[0])), count, same_bin=same_bin)
     bins: list[list[str]] = [[] for _ in range(count)]
     assigned: dict[str, int] = {}
+    # Bind a group before the per-command deal. Otherwise each command can
+    # place the two paths on different bins, and a later pack cannot put them
+    # back in one process.
+    universe = [name for group in groups for name in group]
+    multi = [atom for atom in _same_bin_atoms(universe, same_bin) if len(atom) > 1]
+    for index, atom in enumerate(multi):
+        home = index % count
+        for name in atom:
+            assigned[name] = home
+            bins[home].append(name)
     for group in groups:
         ordered = sorted(set(group))
         covered = {assigned[name] for name in ordered if name in assigned}

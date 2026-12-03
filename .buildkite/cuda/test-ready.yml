@@ -6,8 +6,10 @@
 # (or VLLM_OMNI_SHARD_TIMINGS). Those builds are other pull requests, so the
 # estimate includes whatever those pull requests changed. The profile is a
 # greedy packing of measured files into bins that fit 80% of
-# `timeout_in_minutes`. The remaining 20% covers checkout, collection, and
-# startup, which are not in the file durations.
+# `timeout_in_minutes`, unless the step sets `file_time_budget_ratio`.
+# The remaining fraction covers checkout, collection, and startup, which are
+# not in the file durations. `same_bin` groups are one weight, so those files
+# stay in one process.
 # Each bin is a file list and that shard runs only those files. No usable
 # timings opens the smaller of MAX_AUTOMATIC_SHARDS and the files whose marks
 # satisfy the command's -m. A file that cannot be checked, or whose static
@@ -253,7 +255,18 @@ steps:
 
       - label: "Engine&Model Executor&Work Test · H100"
         timeout_in_minutes: 15
-        automatic_shard: true
+        # Warm file sums for this label fit 80% of 15 minutes (720s), so a
+        # boolean automatic_shard stays one job. Checkout, collection of the
+        # four directories, and compile variance then use the rest of the
+        # 900s timeout. Pack against half the timeout so that band opens
+        # another job. full_batch reuses the flow_graph fa2 compile in the
+        # same process; same_bin keeps that pair in one bin when the packer
+        # would otherwise separate the two heaviest files.
+        automatic_shard:
+          file_time_budget_ratio: 0.5
+          same_bin:
+            - - tests/model_executor/models/cosyvoice3/test_cosyvoice3_flow_graph.py
+              - tests/model_executor/models/cosyvoice3/test_cosyvoice3_full_batch.py
         source_file_dependencies: engine_model_executor_worker_function
         commands:
           - "pytest -sv tests/engine/ tests/model_executor/ tests/worker_v2/ tests/worker/ -m 'core_model and cuda and H100' --run-level 'core_model'"

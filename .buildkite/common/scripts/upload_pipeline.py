@@ -24,13 +24,18 @@ Test pipeline mode (e.g. test-merge.yml, test-nightly.yml, test-weekly.yml):
     List used shared helpers in job dependencies so mixed diffs retain their consumers.
   - Expand uploader-only ``mirror_hardwares`` into ``agents`` (+ optional ``image``
     for NPU) + ``plugins`` + ``retry`` (see ci_mirror_hardwares.yml).
-  - ``automatic_shard: true`` is uploader-only. Before planning, the uploader
-    tries to build a per-step profile from recent passed ``timings/jobs``
-    artifacts (or ``VLLM_OMNI_SHARD_TIMINGS``). Ready excludes ``main`` and uses
+  - ``automatic_shard: true`` is uploader-only. A mapping is the same switch
+    plus a step-local ``file_time_budget_ratio`` and ``same_bin`` groups; the
+    uploader still strips the key. Before planning, the uploader tries to
+    build a per-step profile from recent passed ``timings/jobs`` artifacts
+    (or ``VLLM_OMNI_SHARD_TIMINGS``). Ready excludes ``main`` and uses
     pull-request builds; merge stays on ``main``. That profile packs measured
-    files into bins that fit ``timeout_in_minutes``. Each bin is uploaded as a
-    file list and the shard runs only that list. With no profile the step stays
-    one job and still records ``timings/jobs/*.json``.
+    files into bins that fit the step's file-time budget (default 80% of
+    ``timeout_in_minutes``). ``same_bin`` paths are one weight. Each bin is
+    uploaded as a file list and the shard runs only that list. With no
+    profile the step still records ``timings/jobs/*.json``. It splits
+    confirmed marker matches up to ``MAX_AUTOMATIC_SHARDS`` and does not
+    separate a ``same_bin`` group. No confirmed match stays one job.
   - Omit ``mirror_hardwares`` to compose ``{chip}_{n}`` from pytest ``-m`` SKU
     markers plus ``cards_n`` (max of several positives; ``not cards_1`` with no
     positive ``cards_*`` uses that chip's highest existing preset). An explicit
