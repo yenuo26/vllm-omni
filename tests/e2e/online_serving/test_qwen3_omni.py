@@ -32,10 +32,7 @@ _CI_DEPLOY = get_deploy_config_path("ci/qwen3_omni_moe.yaml")
 
 # The production YAML leaves the Thinker prefix cache off with model runner
 # v2. These args turn it back on for the Thinker and Talker and pin the
-# block size. CI overlay pins ``async_chunk: False``; the existing server
-# keeps ``--no-async-chunk``. Production Qwen YAML is ``async_chunk: true``,
-# so a sibling server boots with ``--async-chunk`` and the same cache
-# overrides (async output builder).
+# block size.
 BLOCK_SIZE = 16
 _PREFIX_CACHE_SERVER_ARGS = [
     "--block-size",
@@ -44,23 +41,11 @@ _PREFIX_CACHE_SERVER_ARGS = [
     '{"0": {"enable_prefix_caching": true}, "1": {"enable_prefix_caching": true}}',
     "--enable-prompt-tokens-details",
 ]
-# Keep every ``default`` test contiguous, then the ``prefix_cache_async_chunk``
-# tests. ``omni_server`` is module-scoped per param, so a param change tears the
-# server down. Interleaving these restarts the default server.
+# Every online Instruct case in this file shares one module-scoped
+# ``--async-chunk`` server (production Qwen YAML is ``async_chunk: true``;
+# the CI overlay still pins false and the CLI flag overrides it). Do not
+# boot a second ``--no-async-chunk`` sibling in this module.
 test_params = [
-    pytest.param(
-        OmniServerParams(
-            model=_MODEL,
-            stage_config_path=_CI_DEPLOY,
-            use_stage_cli=True,
-            server_args=["--no-async-chunk", *_PREFIX_CACHE_SERVER_ARGS],
-            stage_init_timeout=(QWEN3_OMNI_COLD_STAGE_INIT_TIMEOUT_S if current_omni_platform.is_rocm() else None),
-            init_timeout=QWEN3_OMNI_COLD_INIT_TIMEOUT_S if current_omni_platform.is_rocm() else None,
-        ),
-        id="default",
-    )
-]
-prefix_cache_async_chunk_params = [
     pytest.param(
         OmniServerParams(
             model=_MODEL,
@@ -70,7 +55,7 @@ prefix_cache_async_chunk_params = [
             stage_init_timeout=(QWEN3_OMNI_COLD_STAGE_INIT_TIMEOUT_S if current_omni_platform.is_rocm() else None),
             init_timeout=QWEN3_OMNI_COLD_INIT_TIMEOUT_S if current_omni_platform.is_rocm() else None,
         ),
-        id="prefix_cache_async_chunk",
+        id="default",
     )
 ]
 
@@ -364,12 +349,12 @@ def _assert_omni_payload_complete(resp) -> None:
     assert has_audio
 
 
-# These two stay after every ``default`` test. See the note on ``test_params``.
+# Same module-scoped ``--async-chunk`` server as the other Instruct cases.
 @pytest.mark.advanced_model
 @pytest.mark.core_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", prefix_cache_async_chunk_params, indirect=True)
+@pytest.mark.parametrize("omni_server", test_params, indirect=True)
 def test_thinker_prefix_caching_async_chunk_identical(omni_server, online_client) -> None:
     """Production path: ``async_chunk: true`` plus thinker/talker prefix cache.
 
@@ -395,7 +380,7 @@ def test_thinker_prefix_caching_async_chunk_identical(omni_server, online_client
 @pytest.mark.core_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", prefix_cache_async_chunk_params, indirect=True)
+@pytest.mark.parametrize("omni_server", test_params, indirect=True)
 def test_thinker_prefix_caching_async_chunk_shared_image_prefix(omni_server, online_client) -> None:
     """Shared image / system prefix, different user text — not a full-prompt replay.
 

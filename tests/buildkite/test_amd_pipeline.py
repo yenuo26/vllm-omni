@@ -5689,10 +5689,8 @@ _QWEN3_OMNI_READY_NODES = (
     "tests/e2e/online_serving/test_qwen3_omni.py::test_text_to_text_001[default-rocm]",
     "tests/e2e/online_serving/test_qwen3_omni.py::test_thinker_prefix_caching_text_output[default]",
     "tests/e2e/online_serving/test_qwen3_omni.py::test_thinker_prefix_caching_audio_output[default]",
-    "tests/e2e/online_serving/test_qwen3_omni.py::"
-    "test_thinker_prefix_caching_async_chunk_identical[prefix_cache_async_chunk]",
-    "tests/e2e/online_serving/test_qwen3_omni.py::"
-    "test_thinker_prefix_caching_async_chunk_shared_image_prefix[prefix_cache_async_chunk]",
+    "tests/e2e/online_serving/test_qwen3_omni.py::test_thinker_prefix_caching_async_chunk_identical[default]",
+    "tests/e2e/online_serving/test_qwen3_omni.py::test_thinker_prefix_caching_async_chunk_shared_image_prefix[default]",
     "tests/e2e/online_serving/test_qwen3_omni.py::test_batched_completions_text[default-rocm]",
     "tests/e2e/online_serving/test_qwen3_omni.py::test_batched_completions_audio_out[default-rocm]",
 )
