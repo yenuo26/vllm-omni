@@ -87,9 +87,9 @@ def entry_keys(file: str, branch: str, labels: tuple[str, ...], env: dict[str, s
         ("ci/separate-image", (LABEL,), {}, [CUDA], []),
         ("ci/separate-image", (LABEL, "npu-test"), {}, [], [NPU]),
         (PR_REF, (), {"BACKEND_COMPARISON_ONLY": "1"}, [CUDA], []),
-        (PR_REF, (), {"BACKEND_COMPARISON_ONLY": "smoke", "BACKEND_COMPARISON_PLATFORM": "npu"}, [], [NPU]),
+        (PR_REF, (), {"BACKEND_COMPARISON_ONLY": "smoke", "BACKEND_COMPARISON_PLATFORM": "npu"}, [CUDA], [NPU]),
         (PR_REF, (LABEL, "npu-test"), {"BACKEND_COMPARISON_ONLY": "smoke"}, [], [NPU]),
-        ("main", (), {"BACKEND_COMPARISON_PLATFORM": "npu"}, [], [NPU]),
+        ("main", (), {"BACKEND_COMPARISON_PLATFORM": "npu"}, [CUDA], [NPU]),
     ],
 )
 def test_entry_selection(branch, labels, env, cuda_steps, npu_steps):

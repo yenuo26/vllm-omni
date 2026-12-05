@@ -118,6 +118,11 @@ from the shared CUDA workload. A smoke WAV establishes response validity;
 formal quality, streaming metrics and cross-backend matching require their own
 acceptance evidence. Its dedicated pipeline never uploads ordinary NPU tests.
 
+The five formal NPU adapters are steps in `test-sglang-omni.yml`. The
+`vllm-omni` comparison uploader includes them when
+`BACKEND_COMPARISON_PLATFORM=npu`. Each step resolves `--adapter` and runs on
+Ascend A3. That file's CUDA GPU steps stay the H100 comparison jobs.
+
 Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit
 accuracy flag selects scoring independently of concurrency. Accuracy scenarios
 share their measured inference requests with performance collection and use the
