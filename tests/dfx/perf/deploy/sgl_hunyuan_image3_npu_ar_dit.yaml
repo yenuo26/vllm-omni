@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# SGLang adaptation of vllm-project/vllm-omni#11661's A3 AR TP2 + DiT SP2 case.
+# HunyuanImage3Pipeline is one pipeline. sglang 0.5.23 has no --stages flag, so
+# AR TP2 on devices 0,1 and DiT SP2/EP2 on devices 2,3 are not passed.
+# VAE tiling uses --vae-tiling. VAE patch parallelism, expert parallel, and the
+# vLLM INT8 quantization_config have no equivalent flag here.
+model_path: tencent/HunyuanImage-3.0-Instruct-Distil
+serve_args:
+  backend: sglang
+  num-gpus: 4
+  vae-tiling: true
+  warmup-mode: "off"
