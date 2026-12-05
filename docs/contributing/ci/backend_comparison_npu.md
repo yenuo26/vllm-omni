@@ -3,8 +3,8 @@
 PR 1994 prepares a separate SGLang-Omni smoke on the existing
 `vllm-omni-npu-ci` pipeline. Its first admitted workload is MiniCPM-o 4.5:
 one English Seed-TTS request, concurrency one, no warm-up or quality scorer.
-Image build and device execution still require validation. This preparation
-does not admit NPU jobs to the weekly comparison schedule.
+Image build and device execution still require validation. The single-request
+smoke stays on `vllm-omni-npu-ci`. It is not part of the CUDA weekly schedule.
 
 ```mermaid
 flowchart LR
@@ -32,12 +32,45 @@ same fixed MiniCPM single-request smoke. The external label webhook and the
 new image repository's push/pull permissions must be checked on its first run.
 No new Buildkite schedule or pipeline Steps change is required by this entry.
 
-Both routes keep the ordinary NPU bootstrap closed. A NPU comparison request
-also suppresses the CUDA comparison route, including its PR-ref shortcut.
-Remove `npu-test` before using the CUDA comparison label route again.
-Unsupported model selections, schedules and ordinary-suite flags fail before
-the comparison image builder is uploaded. HunyuanImage and Qwen3-Omni are
-still P0 targets; this first smoke does not select them implicitly.
+Both smoke routes keep the ordinary NPU bootstrap closed. Labels
+`backend-comparison-test` and `npu-test` together still select this smoke and
+skip the CUDA comparison uploader. Remove `npu-test` before using the CUDA
+comparison label route again. Unsupported model selections, schedules and
+ordinary-suite flags fail before the smoke image builder is uploaded.
+HunyuanImage and Qwen3-Omni are still outside this smoke; it does not select
+them implicitly.
+
+## Formal cases on the comparison upload
+
+The five implemented issue 192 cases are steps in
+[`.buildkite/cuda/test-sglang-omni.yml`](../../../.buildkite/cuda/test-sglang-omni.yml).
+`upload-backend-comparison` in [`.buildkite/cuda/pipeline.yml`](../../../.buildkite/cuda/pipeline.yml)
+uploads that file. Set `BACKEND_COMPARISON_PLATFORM=npu` and leave
+`BACKEND_COMPARISON_ONLY` empty. Do not combine that request with `NIGHTLY`,
+`WEEKLY`, `NON_CRITICAL`, or `MIRROR_HW`. This is not a new Buildkite schedule.
+
+The NPU image step in that file runs `.buildkite/npu/scripts/comparison_image.py`
+through `build-comparison-image.sh --image-only`. The recipe is unchanged: a
+digest-pinned A3 base, `lmsysorg/sglang:v0.5.23-cann9.1.0-a3`. The script then
+copies that digest to
+`swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3`
+so the case steps can name the image when the file is uploaded. Case steps run
+on `ascend-a3`, `npu-2` or `npu-4`, and invoke
+`resolve_comparison_config --adapter`.
+
+| Case | Adapter | Class |
+| --- | --- | --- |
+| MiniCPM Seed-TTS C64 | `tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json` | `npu-2` |
+| Qwen3-Omni Seed-TTS C64 | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json` | `npu-4` (3 devices: Thinker TP2 on 0,1 and Talker plus Code2Wav on 2, matching main `platforms.npu`; there is no 3-card class) |
+| Qwen3-TTS Base C64 | `tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json` | `npu-2` |
+| HunyuanImage AR+DiT | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json` | `npu-4` |
+| HunyuanImage DiT SP4 | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json` | `npu-4` |
+
+CUDA GPU steps in the same file stay skipped while the platform is `npu`.
+The weekly, refresh, and smoke generators are unchanged and do not select
+these adapters. Rows without a matching source JSON stay unimplemented; those
+notes remain on PR #23 and the issue. H3-image is not a case. No device run or
+image publish is claimed by this document.
 
 ## Reproducible environment and inputs
 

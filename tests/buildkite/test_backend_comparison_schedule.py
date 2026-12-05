@@ -240,7 +240,13 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         assert job["agents"] == {"queue": "mithril-h100-pool"}
         assert job["concurrency"] == 2
         assert job["concurrency_group"] == "vllm-omni/pr1994/sglang-smoke"
-        container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
+        pod = next(iter(job["plugins"][0].values()))["podSpec"]
+        assert pod["serviceAccountName"] == "h100-job"
+        assert pod["runtimeClassName"] == "nvidia"
+        assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+        assert pod["volumes"][1] == {"name": "hf-cache", "emptyDir": {}}
+        container = pod["containers"][0]
+        assert container["env"][0]["valueFrom"]["secretKeyRef"]["name"] == "hf-readonly-token"
         assert container["resources"]["limits"]["nvidia.com/gpu"] == cards
         if key in {
             "perf-sglang-qwen-image-21",
@@ -344,6 +350,12 @@ def test_minicpm_performance_runs_after_audio_smoke_on_one_gpu(comparison_runner
     ]
 
 
+def test_npu_platform_uploads_sglang_omni_yaml(comparison_runner):
+    result, calls = comparison_runner({"BACKEND_COMPARISON_PLATFORM": "npu", "BACKEND_COMPARISON_ONLY": ""})
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload .buildkite/cuda/test-sglang-omni.yml"]
+
+
 def test_existing_label_selected_comparison_still_uploads(comparison_runner):
     result, calls = comparison_runner(
         {"BACKEND_COMPARISON_ONLY": "", "BUILDKITE_BRANCH": "congw729:ci/separate-image", "BUILDKITE_SOURCE": "webhook"}
@@ -352,7 +364,12 @@ def test_existing_label_selected_comparison_still_uploads(comparison_runner):
     assert calls == ["buildkite-agent pipeline upload .buildkite/cuda/test-sglang-omni.yml"]
     template = yaml.safe_load((ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text())
     tts = next(step for step in template["steps"] if step["key"] == "nightly-sglang-omni-qwen3-tts")
-    assert tts["if"] == 'build.source == "schedule"'
+    assert tts["if"] == (
+        'build.source == "schedule" && '
+        '(build.env("BACKEND_COMPARISON_PLATFORM") == null || '
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "" || '
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "cuda")'
+    )
 
 
 def test_shared_bootstrap_reaches_the_pr_owned_cuda_entry():
