@@ -53,6 +53,7 @@ include:
   `vllm-omni-local-test`) plus optional Buildkite scheduled nightly; optional
   archive to `vllm-omni-kanban` via `push_report_to_kanban.py` / `push_kanban_report.py`
 - `review-pr`: provides a structured workflow for reviewing pull requests
+- `vllm-omni-perf-comparison-report`: diagnoses a vLLM-Omni性能日报 row that looks empty when a nightly result file exists, using the MiniCPM H100 duplexEval concurrency-8 case
 - `ci-resource-pool-stats`: fetches Buildkite build data for `vllm-omni` and
   `vllm-omni-npu-ci` pipelines and computes per-resource-pool queue wait time
   (avg, max, p50, p90) and occupancy statistics for the previous day (UTC);
