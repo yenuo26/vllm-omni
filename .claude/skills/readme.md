@@ -53,6 +53,7 @@ include:
   `vllm-omni-local-test`) plus optional Buildkite scheduled nightly; optional
   archive to `vllm-omni-kanban` via `push_report_to_kanban.py` / `push_kanban_report.py`
 - `review-pr`: provides a structured workflow for reviewing pull requests
+- `vllm-omni-perf-comparison-report`: generates the daily **vLLM-Omni性能日报** (vLLM-Omni vs SGLang) — reads issue #192 scenes, fills from omni-reviewbot `buildkite_nightly_raw` + `framework_comparison`, applies live #403 remarks, emails styled HTML to `wangyu382@huawei.com`, and archives the standalone HTML under `kanban/data/vllm_omni/sglang_comparison_report/`; also diagnoses blank metric cells when a nightly result file exists
 - `ci-resource-pool-stats`: fetches Buildkite build data for `vllm-omni` and
   `vllm-omni-npu-ci` pipelines and computes per-resource-pool queue wait time
   (avg, max, p50, p90) and occupancy statistics for the previous day (UTC);
